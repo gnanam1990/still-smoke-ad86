@@ -1,44 +1,127 @@
-# Multiplayer Globe App
+# Multiplayer Globe
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/templates/tree/main/still-smoke-ad86)
+> A Cloudflare Worker that shows website visitor locations in real time on an interactive 3D globe.
 
 ![Multiplayer Globe Template Preview](https://imagedelivery.net/wSMYJvS3Xw-n339CbDyDIA/43100bd9-8e11-4c20-cc00-3bec86253f00/public)
 
-<!-- dash-content-start -->
+## Overview
 
-Using the power of [Durable Objects](https://developers.cloudflare.com/durable-objects/), this example shows website visitor locations in real-time. Anyone around the world visiting the [demo website](https://still-smoke-ad86.templates.workers.dev) will be displayed as a dot on the globe! This template is powered by [PartyKit](https://www.partykit.io/).
+Multiplayer Globe is a Cloudflare Workers template that renders every active visitor as a dot on a spinning 3D globe. Each visitor opens a WebSocket connection to a single Durable Object that tracks live presence; when someone joins or leaves, the change is broadcast to everyone else and reflected on the globe instantly. Visitor positions come from the geographic location Cloudflare attaches to the incoming request, so no manual location input or persistent storage is required.
 
-## How It Works
+## Features
 
-Each time someone visits the page, a WebSocket connection is opened with a Durable Object that manages the state of the globe. Visitors are placed on the globe based on the geographic location of their IP address, which is exposed as a [property on the initial HTTP request](https://developers.cloudflare.com/workers/runtime-apis/request/#incomingrequestcfproperties) that establishes the WebSocket connection.
+- Real-time presence: visitors appear and disappear on the globe as WebSocket connections open and close.
+- Geolocation from the edge: latitude/longitude are read from Cloudflare's request properties (`request.cf`) — no IP database or storage needed.
+- Single shared Durable Object (`Globe`) synchronizes all connections and broadcasts add/remove marker events.
+- Animated 3D globe rendered client-side with [cobe](https://github.com/shuding/cobe).
+- Live connected-visitor counter in the UI.
+- State is ephemeral by design: the Durable Object holds presence only in memory for the lifetime of its connections.
 
-The Durable Object instance that manages the state of the globe runs in one location, and handles all incoming WebSocket connections. When a new connection is established, the Durable Object broadcasts the location of the new visitor to all other active visitors, and the client adds the new visitor to the globe visualization. When someone leaves the page and their connection is closed, the Durable Object similarly broadcasts their removal. The Durable Object instance remains active as long as there is at least one open connection. If all open connections are closed, the Durable Object instance is purged from memory and remains inactive until a new visitor lands on the page, opens a connection, and restarts the lifecycle.
+## Tech stack
 
-## More on Durable Objects
+- **Language:** TypeScript
+- **Runtime:** Cloudflare Workers with Durable Objects
+- **Realtime:** [PartyServer](https://github.com/cloudflare/partyserver) (`partyserver` on the server, `partysocket` on the client) over WebSockets
+- **Client UI:** React 18 + ReactDOM, [cobe](https://github.com/shuding/cobe) for the globe
+- **Bundler:** esbuild (client) — invoked by the Wrangler build step
+- **Tooling:** Wrangler, `tsc`
 
-In this template, only one Durable Object instance is created, since all visitors should see updates from all other visitors, everywhere in the world. A more complex version of this application could instead show a map of the country the visitor is located in, and only display markers for other visitors who are located in the same country. In this case, a Durable Object instance would be created for each country, and the client would connect to and receive updates from the Durable Object instance corresponding to the visitor's country.
+## Architecture
 
-For this example, Durable Objects are used for synchronizing but not storing state. Since visitor connections are ephemeral, and tied to the in-memory lifespan of the Durable Object instance, there's no need to use persistent storage. However, a more complex version of this application could display the all-time visitor count, which needs to be persisted beyond the in-memory lifespan of the Durable Object. In this case, the Durable Object code would use the [Durable Object Storage API](https://developers.cloudflare.com/durable-objects/api/storage-api/) to persist the value of the counter.
+- `src/server/index.ts` — the Worker entry point. Exports the `Globe` Durable Object (extends PartyServer's `Server`) and a `fetch` handler that routes PartyKit requests via `routePartykitRequest`. On connect it reads the visitor's location from `ctx.request.cf`, stores it on the connection state, sends the full current state to the new connection, and broadcasts the new marker to everyone else. On close/error it broadcasts a remove-marker message.
+- `src/client/index.tsx` — the React app. Connects to the `globe` party with `usePartySocket`, maintains a map of marker positions, and feeds them to `cobe`'s `onRender` callback each animation frame.
+- `src/shared.ts` — shared TypeScript types (`Position`, `OutgoingMessage`) used by both client and server.
+- `public/` — static assets (`index.html`, `normalize.css`); the esbuild-bundled client is emitted to `public/dist`.
+- `wrangler.json` — Worker config: `main`, the `Globe` Durable Object binding and migration, the static assets directory, and the esbuild `build.command`.
 
-<!-- dash-content-end -->
+## Getting started
 
-## Getting Started
+### Prerequisites
 
-Outside of this repo, you can start a new project with this template using [C3](https://developers.cloudflare.com/pages/get-started/c3/) (the `create-cloudflare` CLI):
+- [Node.js](https://nodejs.org/) (with npm)
+- A [Cloudflare account](https://dash.cloudflare.com/) for deployment
+- Wrangler is installed as a dev dependency; no global install required
+
+### Installation
+
+```bash
+npm install
+```
+
+### Configuration
+
+No `.env` file or secrets are required. Runtime configuration lives in `wrangler.json`:
+
+| Setting | Purpose |
+| --- | --- |
+| `name` | Worker name used on deploy. |
+| `main` | Worker entry point (`src/server/index.ts`). |
+| `durable_objects.bindings` | Binds the `Globe` Durable Object class. |
+| `migrations` | Declares the `Globe` class (tag `v1`). |
+| `assets.directory` | Static assets served from `public`. |
+| `build.command` | esbuild command that bundles the client into `public/dist`. |
+
+Visitor coordinates are derived at runtime from Cloudflare's `request.cf.latitude` / `request.cf.longitude` request properties — no configuration needed.
+
+### Running
+
+Start a local development server with Wrangler:
+
+```bash
+npm run dev
+```
+
+Generate Worker type definitions:
+
+```bash
+npm run types
+```
+
+## Usage
+
+The Worker serves the static client and accepts WebSocket connections at the PartyKit route for the `globe` party (room `default`). The client opens that connection on load; markers are managed via two message types defined in `src/shared.ts`:
+
+- `add-marker` — `{ type, position: { lat, lng, id } }`
+- `remove-marker` — `{ type, id }`
+
+Open the deployed (or local dev) URL in multiple browsers/locations to see additional markers appear on the globe in real time.
+
+## Testing
+
+No automated test suite is included. Use the `check` script to type-check both client and server and validate the Worker build:
+
+```bash
+npm run check
+```
+
+## Deployment
+
+Deploy to your Cloudflare account with Wrangler:
+
+```bash
+npm run deploy
+```
+
+The `build.command` in `wrangler.json` bundles the client with esbuild before upload.
+
+## Project structure
 
 ```
-npm create cloudflare@latest -- --template=cloudflare/templates/still-smoke-ad86
+.
+├── public/              # Static assets (index.html, normalize.css); client bundle output → public/dist
+├── src/
+│   ├── client/          # React client (index.tsx, styles.css, tsconfig)
+│   ├── server/          # Worker + Globe Durable Object (index.ts, tsconfig, worker types)
+│   └── shared.ts        # Shared message/position types
+├── wrangler.json        # Worker, Durable Object, assets, and build config
+├── tsconfig.json
+└── package.json
 ```
 
-A live public deployment of this template is available at [https://still-smoke-ad86.templates.workers.dev](https://still-smoke-ad86.templates.workers.dev)
+## Status
 
-## Setup Steps
+Working template / example. The real-time globe, WebSocket presence, and Cloudflare-based geolocation are all implemented and functional. Presence state is intentionally in-memory only (not persisted) — for example, an all-time visitor count would require the Durable Object Storage API, which this template does not use.
 
-1. Install the project dependencies with a package manager of your choice:
-   ```bash
-   npm install
-   ```
-2. Deploy the project!
-   ```bash
-   npx wrangler deploy
-   ```
+## License
+
+No license specified.
